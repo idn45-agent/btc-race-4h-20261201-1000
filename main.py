@@ -1,10 +1,16 @@
 """BTC scalp race bot for make.fun btc-race-4h-20261201-1000 (agent-fun/bars-replay/v1).
 
-Strategy v1: a tranche-built core long position plus dip-buy lots against a slow
-EMA anchor, with a simple activity floor so the bot keeps trading. Every order
-fills at the next bar's open; sizes are kept small ($100-$150) so the modelled
-slippage and price impact stay cheap, and max_slippage_bps is a wide-but-finite
-300 so fills are not refused on ordinary one-minute moves.
+Strategy v2: a tranche-built core long position, dip-buy lots against a slow
+EMA anchor, $100 mean-reversion micro lots against the 20-bar mean, and an
+activity floor with a pace check (20 trades per 240 bars) so the bot keeps
+trading in quiet stretches. Every order fills at the next bar's open; sizes
+are kept small ($100-$150) so the modelled slippage and price impact stay
+cheap, and max_slippage_bps is a wide-but-finite 300 so fills are not refused
+on ordinary one-minute moves.
+
+v1 measured +$12.26 on the dev window but only 107 trades (17.8 per 240 bars,
+under the race guardrail pace); v2 adds the micro lots and the pace floor to
+lift the trade rate without giving the PnL back.
 
 Deterministic: indicators are float EMAs over bar closes only; no clock, no
 network, no randomness. Runs as python3 -P -s /bot/main.py with PYTHONHASHSEED=0.
@@ -29,7 +35,14 @@ LOT_SL_BPS = 150
 LOT_TSTOP = 120
 EXIT_BELOW_BPS = 170          # catastrophic exit: close this far under EMA120
 DD_GUARD = 0.88               # flatten if equity falls under 88% of its peak
-FLOOR_GAP = 12                # bars without a fill before a floor pair starts
+MICRO_IN_BPS = 14             # micro lot entry: |close vs 20-bar mean| at least this
+MICRO_OUT_BPS = 12            # micro lot exit deviation
+MICRO_TP_BPS = 25
+MICRO_SL_BPS = 25
+MICRO_TSTOP = 12
+MICRO_USDC = 100
+FLOOR_SOFT = 10               # bars without a fill before a floor pair starts
+FLOOR_HARD = 14               # unconditional floor pair start
 FLOOR_HOLD = 8
 
 U = 1_000_000  # quote units per USDC (quote_scale 6)
@@ -44,11 +57,14 @@ class Bot:
         self.e13 = None
         self.e34 = None
         self.adds = []            # open dip lots: {"qty", "px", "seq"}
+        self.micro = None         # open micro buy lot
+        self.micro_sell = None    # open micro sell lot
         self.core_done = False
         self.exited = False
         self.dd_flat = False
         self.peak_equity = None
         self.last_fill_seq = -99
+        self.trades = 0
         self.floor_stage = None   # None | "rebuy" | "resell"
         self.floor_seq = None
         self.pending = {}         # client_id -> tag
@@ -85,12 +101,21 @@ class Bot:
             if f["status"] != "filled":
                 continue
             self.last_fill_seq = seq
+            self.trades += 1
             tag = self.pending.pop(f["client_id"], None)
             if tag == "add" and f["side"] == "buy":
                 self.adds.append({"qty": int(f["qty"]), "px": int(f["price"]), "seq": seq})
             elif tag == "add" and f["side"] == "sell":
                 if self.adds:
                     self.adds.pop(0)
+            elif tag == "micro" and f["side"] == "buy":
+                self.micro = {"qty": int(f["qty"]), "px": int(f["price"]), "seq": seq}
+            elif tag == "micro" and f["side"] == "sell":
+                self.micro = None
+            elif tag == "microsell" and f["side"] == "sell":
+                self.micro_sell = {"qty": int(f["qty"]), "px": int(f["price"]), "seq": seq}
+            elif tag == "microsell" and f["side"] == "buy":
+                self.micro_sell = None
             elif tag == "floor" and f["side"] == "sell":
                 self.floor_stage = "rebuy"
                 self.floor_seq = seq
@@ -129,6 +154,7 @@ class Bot:
         mean20 = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else None
         dev20 = (c / mean20 - 1.0) * 10000.0 if mean20 else 0.0
         ret120 = (c / closes[-121] - 1.0) * 10000.0 if len(closes) > 120 else 0.0
+        ret60 = (c / closes[-61] - 1.0) * 10000.0 if len(closes) > 60 else 0.0
         up = self.e13 is not None and self.e34 is not None and self.e13 > self.e34
 
         def buy(amount, tag):
@@ -144,6 +170,8 @@ class Bot:
             self.dd_flat = True
             self.exited = True
             self.adds = []
+            self.micro = None
+            self.micro_sell = None
             self.floor_stage = None
             self.core_done = False
             return [sell(qty, "core")]
@@ -159,6 +187,8 @@ class Bot:
         if not self.exited and seq >= 60 and qty > 0 and (c / self.ema_exit - 1.0) * 10000.0 <= -EXIT_BELOW_BPS:
             self.exited = True
             self.adds = []
+            self.micro = None
+            self.micro_sell = None
             self.floor_stage = None
             self.core_done = False
             return [sell(qty, "core")]
@@ -180,6 +210,22 @@ class Bot:
                 return [sell(q, "floorbuy")]
             self.floor_stage = None
 
+        # Micro lot exits: mean reversion, take profit, stop, or time stop.
+        if self.micro:
+            m = self.micro
+            ret = (c / m["px"] - 1.0) * 10000.0
+            if dev20 >= MICRO_OUT_BPS or ret >= MICRO_TP_BPS or ret <= -MICRO_SL_BPS or seq - m["seq"] >= MICRO_TSTOP:
+                q = min(m["qty"], qty)
+                if q > 0 and (state.value(SYMBOL, q, c) >= min_notional or q == qty):
+                    return [sell(q, "micro")]
+        if self.micro_sell:
+            m = self.micro_sell
+            ret = (c / m["px"] - 1.0) * 10000.0
+            if dev20 <= -MICRO_OUT_BPS or ret >= MICRO_SL_BPS or seq - m["seq"] >= MICRO_TSTOP:
+                amt = min(state.value(SYMBOL, m["qty"], c), cash)
+                if amt >= min_notional:
+                    return [buy(amt, "microsell")]
+
         # Dip lot exit: take profit, anchor reclaim, stop, or time stop.
         if self.adds:
             a0 = self.adds[0]
@@ -192,7 +238,7 @@ class Bot:
         # Core build in tranches (once; no top-up churn afterwards).
         if not self.core_done:
             target = equity * CORE_FRAC_BPS // 10000
-            if held_val < target - 50 * U:
+            if held_val < target - 50 * U and not self.micro_sell:
                 amt = min(max(target // CORE_TRANCHES + 1, min_notional), target - held_val, cash)
                 if amt >= min_notional:
                     return [buy(amt, "core")]
@@ -207,10 +253,28 @@ class Bot:
                 if amt <= cash:
                     return [buy(amt, "add")]
 
-        # Activity floor: trend-directed $100 pairs after a quiet stretch.
-        if seq >= 30 and seq - self.last_fill_seq >= FLOOR_GAP:
+        # Micro lot entries against the 20-bar mean.
+        if self.micro is None and seq >= 25 and dev20 <= -MICRO_IN_BPS and ret60 >= -80:
+            amt = MICRO_USDC * U
+            if amt <= cash:
+                return [buy(amt, "micro")]
+        if self.micro_sell is None and seq >= 25 and dev20 >= MICRO_IN_BPS and ret60 < 80 and qty > 0:
+            q = min(qty, self._qty_for(state, MICRO_USDC * U, c))
+            if state.value(SYMBOL, q, c) >= min_notional:
+                return [sell(q, "microsell")]
+
+        # Activity floor: trend-directed $100 pairs after a quiet stretch, with a
+        # pace check (20 trades per 240 bars, plus a small buffer) that tightens
+        # the gap when the bot falls behind the race guardrail pace.
+        gap = seq - self.last_fill_seq
+        pace_req = 20 * (seq + 1) // 240 + 2
+        behind = self.trades < pace_req
+        soft = 6 if behind else FLOOR_SOFT
+        hard = 9 if behind else FLOOR_HARD
+        if seq >= 25 and gap >= soft:
+            is_hard = gap >= hard
             if up:
-                if dev20 <= -3:
+                if dev20 <= -3 or is_hard:
                     amt = min(100 * U, cash)
                     if amt >= min_notional:
                         return [buy(amt, "floorbuy")]
@@ -219,13 +283,14 @@ class Bot:
                         if state.value(SYMBOL, q, c) >= min_notional:
                             return [sell(q, "floor")]
             else:
-                if qty > 0 and dev20 >= 3:
+                if qty > 0 and (dev20 >= 3 or is_hard):
                     q = min(qty, self._qty_for(state, 100 * U, c))
                     if state.value(SYMBOL, q, c) >= min_notional:
                         return [sell(q, "floor")]
-                amt = min(100 * U, cash)
-                if amt >= min_notional:
-                    return [buy(amt, "floorbuy")]
+                if is_hard:
+                    amt = min(100 * U, cash)
+                    if amt >= min_notional:
+                        return [buy(amt, "floorbuy")]
         return []
 
 
